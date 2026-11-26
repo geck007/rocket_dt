@@ -74,28 +74,33 @@ def test_noise_level_saturation_and_quantisation():
 
 
 def test_rates_and_latency():
-    cfg = SensorsConfig(imu=[_perfect_imu(rate_hz=100, latency_s=0.01)], baro=BaroConfig(station=1.0, rate_hz=25))
+    cfg = SensorsConfig(imu=[_perfect_imu(rate_hz=100, latency_s=0.01)],
+                        baro=[BaroConfig(name="baro0", station=1.0, rate_hz=25),
+                              BaroConfig(name="baro1", station=1.0, rate_hz=50, latency_s=0.012)])
     suite = SensorSuite(cfg, DT)
-    got = {"imu": [], "baro": []}
+    got = {"imu": [], "baro": [], "baro1": []}
     for k in range(250):  # 0.5 s
         tr = _truth(t=k * DT)
         suite.step(k, tr)
         r = suite.read(tr.t)
         got["imu"] += [(tr.t, s.t) for s in r.imu["imu0"]]
-        got["baro"] += [(tr.t, s.t) for s in r.baro]
+        got["baro"] += [(tr.t, s.t) for s in r.baro["baro0"]]
+        got["baro1"] += [(tr.t, s.t) for s in r.baro["baro1"]]
     assert len(got["imu"]) == 49 and len(got["baro"]) == 13  # 100 Hz minus the last 10 ms, 25 Hz
+    assert len(got["baro1"]) == 25  # 50 Hz minus the last 12 ms
     assert all(t_read - t_s == pytest.approx(0.01) for t_read, t_s in got["imu"])
     assert all(t_read == t_s for t_read, t_s in got["baro"])
+    assert all(t_read - t_s == pytest.approx(0.012) for t_read, t_s in got["baro1"])
 
 
 def test_barometer_and_pressure_altitude():
-    b = BaroConfig(station=1.0, noise_pa=0, bias_sigma_pa=0, resolution_pa=0, lag_s=0, temperature_bias_sigma_k=0,
+    b = BaroConfig(name="baro0", station=1.0, noise_pa=0, bias_sigma_pa=0, resolution_pa=0, lag_s=0, temperature_bias_sigma_k=0,
                    temperature_noise_k=0)
-    r = _one(SensorSuite(SensorsConfig(baro=b), DT), _truth(pos=(0, 0, 1000.0))).baro[0]
+    r = _one(SensorSuite(SensorsConfig(baro=[b]), DT), _truth(pos=(0, 0, 1000.0))).baro["baro0"][0]
     assert r.pressure == pytest.approx(ATM.at(1000.0).pressure)
     assert pressure_altitude(r.pressure, ATM.at(0.0).pressure) == pytest.approx(1000.0, abs=0.01)
     b.static_error_coeff = 0.01
-    r = _one(SensorSuite(SensorsConfig(baro=b), DT), _truth(q=20000.0)).baro[0]
+    r = _one(SensorSuite(SensorsConfig(baro=[b]), DT), _truth(q=20000.0)).baro["baro0"][0]
     assert r.pressure - ATM.at(0.0).pressure == pytest.approx(200.0)
 
 
@@ -132,8 +137,16 @@ def test_sensor_config_validation(root):
     with pytest.raises(ConfigError, match="unique"):
         parse_config(bad, root / "configs")
     bad = copy.deepcopy(raw)
-    bad["sensors"]["gnss"]["antenna"] = 1
+    bad["sensors"]["baro"][1]["name"] = "imu1"  # names are unique across all sensors
+    with pytest.raises(ConfigError, match="unique"):
+        parse_config(bad, root / "configs")
+    bad = copy.deepcopy(raw)
+    bad["sensors"]["baro"][0]["port"] = 1
     with pytest.raises(ConfigError, match="unknown key"):
+        parse_config(bad, root / "configs")
+    bad = copy.deepcopy(raw)
+    bad["sensors"]["baro"] = {"name": "baro0", "station": 1.0}  # the old single-barometer form
+    with pytest.raises(ConfigError, match="list"):
         parse_config(bad, root / "configs")
 
 
@@ -144,14 +157,15 @@ class _Recorder(Controller):
         self.n = n
 
     def reset(self):
-        self.imu = {}
-        self.baro, self.gnss, self.calls = [], [], 0
+        self.imu, self.baro = {}, {}
+        self.gnss, self.calls = [], 0
 
     def update(self, inp):
         self.calls += 1
         for k, v in inp.sensors.imu.items():
             self.imu.setdefault(k, []).extend(v)
-        self.baro += inp.sensors.baro
+        for k, v in inp.sensors.baro.items():
+            self.baro.setdefault(k, []).extend(v)
         self.gnss += inp.sensors.gnss
         return np.zeros(self.n)
 
@@ -160,15 +174,17 @@ class _Recorder(Controller):
 def test_closed_loop_plumbing_with_all_sensors(root):
     cfg = load_config(root / "configs/baseline.yaml")
     cfg.simulation.stop_at = "apogee"
-    cfg.sensors.gnss.enabled = True
+    cfg.sensors.gnss = GnssConfig(station=1.0)  # not on the flight hardware; plumbing only
     cfg.sensors.imu[1].enabled = False
     sim = build_simulation(cfg)
     ctrl = sim.controller = _Recorder(sim.rocket.aero.n_canards)
     res = sim.run()
     T = res.events["apogee"] + cfg.simulation.pad_time_s  # sensors and controller also run on the pad
-    assert set(ctrl.imu) == {"imu0"} and set(res.sensors) == {"imu0", "baro", "gnss"}
+    assert set(ctrl.imu) == {"imu0"} and set(ctrl.baro) == {"baro0", "baro1"}
+    assert set(res.sensors) == {"imu0", "baro0", "baro1", "gnss"}
     assert len(ctrl.imu["imu0"]) == pytest.approx(500 * T, abs=3)
-    assert len(ctrl.baro) == pytest.approx(50 * T, abs=2)
+    assert len(ctrl.baro["baro0"]) == pytest.approx(T / (7 * 0.002), abs=2)  # 75 Hz -> every 7th 2 ms step
+    assert len(ctrl.baro["baro1"]) == pytest.approx(50 * T, abs=2)
     assert ctrl.calls == pytest.approx(100 * T, abs=2)
     # GNSS: lock lost during the boost (> 4 g), valid again later; latency 0.1 s
     gv = np.array([s.valid for s in ctrl.gnss])
@@ -178,9 +194,10 @@ def test_closed_loop_plumbing_with_all_sensors(root):
     g = res.sensors["imu0"]
     boost = (g["t"] > 0.5) & (g["t"] < 1.5)
     assert np.median(g["ax"][boost] / g["true_ax"][boost]) == pytest.approx(1.0, abs=0.03)
-    b = res.sensors["baro"]
-    alt = pressure_altitude(b["pressure"], b["pressure"][0])
-    assert np.abs(alt - (b["true_altitude"] - b["true_altitude"][0])).max() < 25.0
+    for name in ("baro0", "baro1"):
+        b = res.sensors[name]
+        alt = pressure_altitude(b["pressure"], b["pressure"][0])
+        assert np.abs(alt - (b["true_altitude"] - b["true_altitude"][0])).max() < 25.0
     n = res.sensors["gnss"]
     ok = n["valid"] > 0
     assert np.abs(n["u"][ok] - n["true_u"][ok]).max() < 15.0

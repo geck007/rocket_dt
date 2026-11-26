@@ -12,8 +12,7 @@ They come from the simulation's own model, so they are still better than a real
 rocket's estimates (OpenRocket, wind tunnel; off by 10-20 %), and they are simplified:
 
 * one Mach number (``model_mach``) for the lift slopes and the drag;
-* linear lift only: no body crossflow lift, no canard downwash on the fins, no
-  roll damping;
+* linear lift only: no body crossflow lift, no canard downwash on the fins;
 * the arms X are taken from the dry (burnout) CG; in the boost the CG is further aft,
   so the arms are shorter (``S_cg_wet`` is the liftoff CG).
 
@@ -29,6 +28,17 @@ With these, the linearised pitch (or yaw) dynamics about the CG are
 
 (restoring moment from the angle of attack, damping from the pitch rate: a component at
 arm X sees an extra angle of attack theta' X / V).
+
+Roll damping (Niskanen 2009, strip theory): a fin strip at radius xi from the axis sees
+an extra angle of attack p xi / V at roll rate p, so a set of N fins gives
+
+    M_roll = -(qbar / V) N CNa0 sum_c_xi2_dxi p          (N m)
+
+with CNa0 = 2 pi / beta the 2-D aerofoil lift slope and sum_c_xi2_dxi = sum_i c_i xi_i^2
+dxi_i over one fin's spanwise strips (chord c_i, width dxi_i). For the free fin can, use
+the tail fins' values and its own roll rate. The 2-D slope ignores the fins' finite span
+and the body's interference; the simulation includes both and gets about a quarter of
+this damping for the tail fins (DETAILS.md, roll damping).
 """
 
 from __future__ import annotations
@@ -62,6 +72,12 @@ class AirframeParams:
     Y_cp_can: float | None = None  # m, radial arm of a canard's CP (MAC) from the rocket's axis
     canard_angles_deg: list[float] | None = None  # roll position of each canard, from body +y towards +z
     CD0: float | None = None  # zero-lift drag coefficient (coast, no thrust), on Sref
+    # roll damping (Niskanen): M = -(qbar / V) N CNa0 sum_c_xi2_dxi p
+    CNa0: float | None = None  # 2-D aerofoil lift slope 2 pi / beta, per rad
+    n_fins: int | None = None  # tail fins (the set on the fin can, if there is one)
+    sum_c_xi2_dxi: float | None = None  # m^4, sum of c_i xi_i^2 dxi_i over one tail fin, xi from the rocket's axis
+    n_canards: int | None = None
+    sum_c_xi2_dxi_can: float | None = None  # m^4, the same for one canard
     # mass: dry = after burnout, wet = at liftoff
     mass: float | None = None  # kg, dry
     S_cg: float | None = None  # m, dry CG station
@@ -87,8 +103,10 @@ def airframe_constants(rocket, mach: float = 0.3) -> dict:
     beta = math.sqrt(max(1.0 - mach * mach, 0.05))
     dry, wet = rocket.mass.at(rocket.motor.burn_time + 1.0), rocket.mass.at(0.0)
     s_cg = dry.cg_station
-    cna = np.array(list(aero.body_cna) + [f.cn_alpha_set(beta) for f in aero.fins if not f.is_canard])
-    x = np.array(list(aero.body_cp_station) + [f.station_cp for f in aero.fins if not f.is_canard]) - s_cg
+    tail = [f for f in aero.fins if not f.is_canard]
+    fins = next((f for f in tail if f.on_fincan), tail[-1] if tail else None)  # the set for the roll-damping sum
+    cna = np.array(list(aero.body_cna) + [f.cn_alpha_set(beta) for f in tail])
+    x = np.array(list(aero.body_cp_station) + [f.station_cp for f in tail]) - s_cg
     V = mach * SOUND_SPEED
     out = {"Sref": aero.ref_area, "d_ref": aero.ref_length, "length": aero.length,
            "CNa_tot": float(cna.sum()), "sum_CNaX": float(cna @ x), "sum_CNaX2": float(cna @ x ** 2),
@@ -97,13 +115,22 @@ def airframe_constants(rocket, mach: float = 0.3) -> dict:
            "CD0": aero.drag_breakdown(mach, V * aero.length / NU_SEA_LEVEL)["total"],
            "mass": float(dry.mass), "S_cg": s_cg, "inertia": dry.inertia.copy(),
            "mass_wet": float(wet.mass), "S_cg_wet": wet.cg_station, "inertia_wet": wet.inertia.copy(),
-           "inertia_fincan_roll": float(dry.fincan_roll_inertia), "burn_time": rocket.motor.burn_time}
+           "inertia_fincan_roll": float(dry.fincan_roll_inertia), "burn_time": rocket.motor.burn_time,
+           "CNa0": 2.0 * math.pi / beta, "n_fins": fins.count if fins else 0,
+           "sum_c_xi2_dxi": _roll_damping_sum(fins) if fins else 0.0, "n_canards": 0, "sum_c_xi2_dxi_can": 0.0}
     can = next((f for f in aero.fins if f.is_canard), None)
     if can is not None:
         out |= {"CNa_can": can.cn_alpha_set(beta), "X_cp_can": can.station_cp - s_cg,
                 "Y_cp_can": can.root_radius + can.planform.mac_span,
-                "canard_angles_deg": [math.degrees(a) for a in can.angles]}
+                "canard_angles_deg": [math.degrees(a) for a in can.angles],
+                "n_canards": can.count, "sum_c_xi2_dxi_can": _roll_damping_sum(can)}
     return out
+
+
+def _roll_damping_sum(f) -> float:
+    """sum c_i xi_i^2 dxi_i over the spanwise strips of one fin of the set (xi from the rocket's axis), m^4."""
+    pf = f.planform
+    return float(np.sum(pf.chord * (f.root_radius + pf.y) ** 2 * pf.dy))
 
 
 def fill_airframe(params: AirframeParams, cfg, rocket=None) -> None:

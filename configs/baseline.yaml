@@ -59,53 +59,78 @@ aero:
 
 # Canard servos (one per canard) - all values are PLACEHOLDERS until bench tests of the real servo.
 actuators:
-  canards:
+  canards:                              # Waveshare ST3215 serial bus servo (Feetech STS family), one per canard
     model: servo                        # ideal | servo
-    limit_deg: 15.0
-    natural_frequency_hz: 15.0          # from a small-step response test
-    damping_ratio: 0.7
-    stiffness: 40.0                     # N m/rad, hang a known torque on the canard, measure the deflection
-    stall_torque: 1.5                   # N m (datasheet)
-    max_rate_dps: 500.0                 # datasheet no-load speed (0.12 s / 60 deg)
-    deadband_deg: 0.1                   # datasheet deadband (us) x deg/us
-    resolution_deg: 0.09                # PWM timer resolution (1 us at ~0.09 deg/us)
-    backlash_deg: 0.2                   # free play servo horn -> canard
+    limit_deg: 15.0                     # command limit (servo angle-limit registers / flight software). The ST3215
+                                        # has no mechanical stop; the model still stops the canard here
+    natural_frequency_hz: 15.0          # PLACEHOLDER - from a small-step response test
+    damping_ratio: 0.7                  # PLACEHOLDER - same test
+    stiffness: 40.0                     # PLACEHOLDER - N m/rad: hang a known torque on the canard, measure the deflection
+    stall_torque: 2.94                  # 30 kg cm at 12 V (datasheet; ~8 % less at 11.1 V, 3S nominal)
+    max_rate_dps: 270.0                 # no-load speed 0.222 s / 60 deg at 12 V (datasheet)
+    deadband_deg: 0.1                   # PLACEHOLDER - the servo's dead-zone register setting
+    resolution_deg: 0.088               # 360 deg / 4096 magnetic encoder (datasheet)
+    backlash_deg: 0.2                   # PLACEHOLDER - metal gears + horn -> canard free play
     hinge_from_root_le: null            # null = canard planform centroid (54 mm aft of the root LE)
 
-# Flight-computer sensors - datasheet-class PLACEHOLDER values. Disable any with enabled: false.
+# Flight-computer sensors: 2 IMUs, 2 barometers, no GNSS. Values from the manufacturers' datasheets
+# (25 degC): a "typ" figure is used as 1 sigma, a "max" figure as 2 sigma; "assumed" = not in the datasheet.
+# Positions are the avionics-bay layout. The simulation step (dt 2 ms) caps sensor rates at 500 Hz.
+# Disable any sensor with enabled: false.
 sensors:
   seed: 0
   imu:
-    - name: imu0                        # ICM-42688-class
+    - name: imu0                        # ST LSM6DSM (DocID028165 Rev 7), high-performance mode
       station: 1.015                    # avionics bay plate
-      rate_hz: 500
-      accel: {range_g: 16, bits: 16, noise_density_ug_rthz: 70, bias_sigma_mg: 20, scale_factor_sigma_pct: 0.5,
-              misalignment_sigma_deg: 0.5}
-      gyro: {range_dps: 2000, bits: 16, noise_density_mdps_rthz: 2.8, bias_sigma_dps: 0.5, scale_factor_sigma_pct: 0.5,
-             misalignment_sigma_deg: 0.5, g_sensitivity_dps_per_g: 0.1}
-    - name: imu1                        # BMI088-class
+      rate_hz: 500                      # ODR up to 6.6 kHz
+      # +-16 g is its largest range; the boost peaks at 11.7 g (no margin for motor vibration in the model)
+      accel: {range_g: 16, bits: 16,
+              noise_density_ug_rthz: 130,       # at +-16 g
+              bias_sigma_mg: 40,                # zero-g offset +-40 mg typ
+              scale_factor_sigma_pct: 1.0,      # sensitivity tolerance +-1 % (stated for the gyro; assumed for accel)
+              misalignment_sigma_deg: 0.5}      # assumed (no cross-axis figure), includes mounting
+      gyro: {range_dps: 2000, bits: 16,
+             noise_density_mdps_rthz: 3.8,
+             bias_sigma_dps: 2.0,               # zero-rate level +-2 dps typ
+             scale_factor_sigma_pct: 1.0,       # +-1 % typ
+             misalignment_sigma_deg: 0.5,       # assumed
+             g_sensitivity_dps_per_g: 0.05}     # assumed equal to the BMI088's
+    - name: imu1                        # Bosch BMI088 (BST-BMI088-DS000-19 rev 1.9)
       station: 1.015
       offset_yz_m: [0.02, 0.0]
-      rate_hz: 500
-      accel: {range_g: 24, bits: 16, noise_density_ug_rthz: 175, bias_sigma_mg: 20, scale_factor_sigma_pct: 0.5,
-              misalignment_sigma_deg: 0.5}
-      gyro: {range_dps: 2000, bits: 16, noise_density_mdps_rthz: 14, bias_sigma_dps: 1.0, scale_factor_sigma_pct: 0.5,
-             misalignment_sigma_deg: 0.5, g_sensitivity_dps_per_g: 0.1}
-  baro:                                 # MS5611-class
-    station: 1.02
-    rate_hz: 50
-    noise_pa: 2.0
-    bias_sigma_pa: 100.0
-    resolution_pa: 1.2
-    lag_s: 0.02
-    static_error_coeff: 0.0             # depends on the vent holes - fit from flight data
-  gnss:                                 # u-blox M10-class; not certain to fly
-    enabled: false
-    station: 1.00
-    rate_hz: 10
-    latency_s: 0.1
-    max_accel_g: 4.0
-    reacquire_s: 1.0
+      rate_hz: 500                      # accel ODR up to 1.6 kHz, gyro 2 kHz
+      accel: {range_g: 24, bits: 16,
+              noise_density_ug_rthz: 175,       # 160 (x, y), 190 (z)
+              bias_sigma_mg: 20,                # zero-g offset 20 mg typ
+              scale_factor_sigma_pct: 1.0,      # assumed (not given for the accel)
+              misalignment_sigma_deg: 0.6}      # cross-axis 0.5 % (0.3 deg) and alignment error 0.5 deg
+      gyro: {range_dps: 2000, bits: 16,
+             noise_density_mdps_rthz: 14,
+             bias_sigma_dps: 1.0,               # zero-rate offset +-1 dps typ
+             scale_factor_sigma_pct: 1.0,       # sensitivity tolerance +-1 % typ
+             misalignment_sigma_deg: 0.75,      # cross-axis +-1 % (0.6 deg) and alignment error 0.5 deg
+             g_sensitivity_dps_per_g: 0.05}     # 0.1 dps/g max
+  baro:
+    - name: baro0                       # ST LPS22HH (DocID030890 Rev 2): low-noise mode, low-pass filter ODR/20
+      station: 1.02
+      rate_hz: 75                       # low-noise mode needs ODR < 100 Hz (simulated: every 7th step, 71 Hz)
+      noise_pa: 0.65                    # 0.0065 hPa RMS (low-noise mode, ODR/20 filter)
+      bias_sigma_pa: 70.0               # absolute accuracy +-0.5 hPa and soldering drift +-0.5 hPa
+      resolution_pa: 0.0244             # 4096 LSB/hPa
+      lag_s: 0.06                       # vented bay ~0.02 s + ODR/20 filter (3.75 Hz) 0.04 s
+      static_error_coeff: 0.0           # depends on the vent holes - fit from flight data
+      temperature_bias_sigma_k: 1.5     # +-1.5 degC
+    - name: baro1                       # TE MS5607-02BA03 (03/2024), OSR 4096
+      station: 1.02
+      rate_hz: 50                       # pressure + temperature conversions take 2 x 8.2 ms
+      latency_s: 0.012                  # result ready after both conversions
+      noise_pa: 2.4                     # 0.024 mbar RMS at OSR 4096
+      bias_sigma_pa: 150.0              # +-1.5 mbar at 25 degC (+-2.5 mbar over -20..85 degC with autozero)
+      resolution_pa: 1.0                # output in 0.01 mbar
+      lag_s: 0.02                       # vented bay
+      static_error_coeff: 0.0
+      temperature_bias_sigma_k: 0.8     # +-0.8 degC at 25 degC
+  gnss: null                            # no receiver on the flight hardware (configs/pad_hold.yaml adds one, what-if)
 
 disturbances:                           # build errors; all zero = a perfect rocket. [y, z] pairs are in body
                                         # axes; angles are rotations about body y (pitch) and z (yaw)

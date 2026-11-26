@@ -38,7 +38,7 @@ changes take effect without reinstalling.
 |---|---|
 | `python scripts/run_sim.py configs/baseline.yaml` | One flight, no controller → `output/baseline/` (flight.csv, sensor CSVs, plots) |
 | `python scripts/run_sim.py configs/vertical_hold.yaml` | Same rocket with the example controller (5° rail, 4 m/s wind) |
-| `python scripts/run_sim.py configs/pad_hold.yaml` | Second example: stays over the pad (same scenario, GNSS on) |
+| `python scripts/run_sim.py configs/pad_hold.yaml` | Second example: stays over the pad (same scenario, plus a what-if GNSS receiver) |
 | `python scripts/run_sim.py configs/baseline.yaml --apogee --canard-schedule "0:0,3:0,3.01:0.5,6:0.5,6.01:0"` | Open-loop canard schedule (replaces the controller) |
 | `python scripts/montecarlo.py configs/vertical_hold.yaml --runs 200 --apogee` | Monte Carlo with the config's dispersions |
 | `python scripts/validate_openrocket.py` | Comparison with the OpenRocket export `data/all.csv` |
@@ -58,7 +58,7 @@ rocket_dt/
   aero.py               aerodynamics (lift, drag, canard vortices, hinge moments)
   mass.py, motor.py     mass properties, burning motor
   atmosphere.py, wind.py
-  sensors.py            IMU, barometer and GNSS models
+  sensors.py            IMU, barometer and GNSS models (flight hardware: 2 IMUs, 2 barometers, no GNSS)
   actuators.py          canard servo model
   control.py            controller interface
   controllers/          one module per controller, found automatically; vertical_hold.py and
@@ -126,7 +126,9 @@ There are two examples, described in [DETAILS.md](DETAILS.md#example-controller-
   keeps the axis vertical.
 * `rocket_dt/controllers/pad_hold.py`, run with `configs/pad_hold.yaml`: keeps the rocket over the pad,
   i.e. minimises its horizontal distance from the pad's vertical. It subclasses `vertical_hold` and
-  overrides `target_direction()`, and it needs GNSS (see [DETAILS.md](DETAILS.md#example-controller-pad_hold)).
+  overrides `target_direction()`. It needs GNSS, which the flight hardware doesn't have: without it, it flies
+  as `vertical_hold`, so `pad_hold.yaml` adds a hypothetical receiver
+  (see [DETAILS.md](DETAILS.md#example-controller-pad_hold)).
 
 ### Controller module
 
@@ -179,9 +181,9 @@ controller:
 | | |
 |---|---|
 | `inp.t` | time, s. Negative on the pad before ignition (`simulation.pad_time_s`, 5 s in the baseline); ignition at 0 |
-| `inp.sensors.imu[name]` | list of `ImuSample(t, accel, gyro)`, sensor frame. Accel is specific force in m/s² (+g along +x on the pad); gyro in rad/s |
-| `inp.sensors.baro` | list of `BaroSample(t, pressure [Pa], temperature [K])`; `rocket_dt.sensors.pressure_altitude()` converts to altitude |
-| `inp.sensors.gnss` | list of `GnssSample(t, valid, position, velocity)`, ENU metres from the pad; NaN without a fix (no fix above 4 g) |
+| `inp.sensors.imu[name]` | list of `ImuSample(t, accel, gyro)`, sensor frame. Accel is specific force in m/s² (+g along +x on the pad); gyro in rad/s. `imu0` LSM6DSM, `imu1` BMI088 |
+| `inp.sensors.baro[name]` | list of `BaroSample(t, pressure [Pa], temperature [K])`; `rocket_dt.sensors.pressure_altitude()` converts to altitude. `baro0` LPS22HH, `baro1` MS5607 |
+| `inp.sensors.gnss` | list of `GnssSample(t, valid, position, velocity)`, ENU metres from the pad; NaN without a fix (no fix above 4 g). Always empty on the flight hardware, which has no GNSS |
 | `inp.truth` | true state, for debugging; not available to real flight software |
 | `cfg.sensors` | mounting, rate and noise of each sensor; `rocket.aero.fins` gives the canard positions |
 
@@ -219,9 +221,19 @@ class Params(AirframeParams):
 | `mass_wet`, `S_cg_wet`, `inertia_wet` | 18.3 kg, 1.229 m, 3×3 array | at liftoff |
 | `inertia_fincan_roll` | 0.026 kg m² | roll inertia of the fin can alone |
 | `burn_time` | 2.1 s | |
+| `CNa0` | 6.59 /rad | 2-D aerofoil lift slope 2π/β (roll damping) |
+| `n_fins`, `sum_c_xi2_dxi` | 4, 5.43×10⁻⁴ m⁴ | tail fins: Σ c_i·ξ_i²·Δξ_i over one fin's spanwise strips, ξ from the rocket's axis |
+| `n_canards`, `sum_c_xi2_dxi_can` | 4, 3.51×10⁻⁵ m⁴ | the same for one canard |
 
 With them, the linearised pitch dynamics about the CG are
-I_yy·θ̈ = −q̄·Sref·`sum_CNaX`·α − q̄·Sref·(`sum_CNaX2`/V)·θ̇ + canard moment.
+I_yy·θ̈ = −q̄·Sref·`sum_CNaX`·α − q̄·Sref·(`sum_CNaX2`/V)·θ̇ + canard moment,
+
+and the roll-damping moment of a fin set (Niskanen 2009) is
+M = −(q̄/V)·N·`CNa0`·Σc_i·ξ_i²·Δξ_i·p, in N m, with p the set's roll rate (for the free fin can, its own
+rate). Sref and the diameter appear only in the non-dimensional coefficient C_ld = M/(q̄·Sref·d) and
+cancel in M. This strip-theory value uses the 2-D lift slope; the simulation, which includes the fins'
+finite span and the body's interference, gets about a quarter of it for the tail fins (see
+[DETAILS.md](DETAILS.md#roll-damping)).
 
 * **Units and conventions:** lift slopes are per rad, referenced to `Sref`, at `model_mach` (default 0.3).
   Stations S are measured aft from the nose tip. The arms X are taken from the dry CG. Inertias are about the
@@ -233,7 +245,7 @@ I_yy·θ̈ = −q̄·Sref·`sum_CNaX`·α − q̄·Sref·(`sum_CNaX2`/V)·θ̇ +
 * **Overrides:** a value set in the config's `params` replaces the computed one.
 * **Simplifications:** the values come from the simulation's own model, so they are better than a real
   rocket's estimates. They are also simplified: one Mach number, no body crossflow lift, no canard downwash
-  on the tail fins, no roll damping. The CG is further aft during the boost, so the arms are shorter then.
+  on the tail fins. The CG is further aft during the boost, so the arms are shorter then.
 * **Examples:** `vertical_hold` and `pad_hold` have these fields but don't use them.
 
 ### Conventions
@@ -245,7 +257,11 @@ I_yy·θ̈ = −q̄·Sref·`sum_CNaX`·α − q̄·Sref·(`sum_CNaX2`/V)·θ̇ +
   e_r = (0, cos φ_k, sin φ_k).
 * **Canard deflection:** positive gives positive roll about +x and a pitching moment about −e_r. Canards k and
   k+2 deflected equal and opposite pitch the rocket without rolling it (mixing in `vertical_hold.py`).
-* **Units:** commands in radians, limited to ±`actuators.canards.limit_deg`.
+* **Units:** commands in radians, limited to ±`actuators.canards.limit_deg` (15°; the ST3215 itself has no mechanical stop).
+* **Actual vs commanded deflection:** with the servo model, the canard's hinge moment pushes it past the
+  command, by about 1.2–2° at 10° and full speed (servo compliance; the stiffness is still a placeholder).
+  A controller's own clip (`max_deflection_deg` in the examples) limits the command, not the canard
+  (see [DETAILS.md](DETAILS.md#canard-overtravel)).
 * **Scaling:** canard force and aerodynamic stiffness both scale with dynamic pressure q, so a gain in
   degrees of deflection per degree of tilt holds across speed, while rate damping scales with 1/speed.
   One canard: ≈ 0.0080·q N m pitch moment per rad (0.0063–0.0097 over `aero.canard_body_carryover`).
@@ -256,8 +272,8 @@ I_yy·θ̈ = −q̄·Sref·`sum_CNaX`·α − q̄·Sref·(`sum_CNaX2`/V)·θ̇ +
 
 Settings and tools available for testing a controller:
 
-* **Servos:** `actuators.canards.model: ideal` or `servo`. The servo's deadband (0.1°), resolution (0.09°)
-  and backlash (0.2°) are on the order of the deflections roll control needs.
+* **Servos:** `actuators.canards.model: ideal` or `servo` (Waveshare ST3215). The servo's deadband (0.1°),
+  resolution (0.088°) and backlash (0.2°) are on the order of the deflections roll control needs.
 * **State knowledge:** `inp.truth` or the sensors.
 * **Launch conditions:** rail tilt (`launch.angle_from_vertical_deg`), wind and turbulence.
 * **Build errors:** all under `disturbances` in the config and in the dashboard sidebar. Each is zero (a

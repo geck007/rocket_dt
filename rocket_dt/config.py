@@ -143,16 +143,17 @@ class AeroConfig:
 
 @dataclass
 class CanardActuatorConfig:
-    """Canard servos, one per canard (see actuators.py). Placeholder values until bench tests."""
+    """Canard servos, one per canard (see actuators.py). Torque, speed: Waveshare ST3215 at 12 V; the
+    dynamics (frequency, damping, stiffness) are placeholders until bench tests."""
     model: str = "ideal"  # "ideal" (follows the command instantly) | "servo" (second order + nonlinearities)
-    limit_deg: float = 15.0  # mechanical stop and command limit
+    limit_deg: float = 15.0  # command limit; the model also stops the canard here
     natural_frequency_hz: float = 15.0  # closed-loop small-signal response (step test)
     damping_ratio: float = 0.7
     stiffness: float = 40.0  # N m/rad, holding stiffness under load (sets the inertia: J = K / wn^2)
-    stall_torque: float = 1.5  # N m
-    max_rate_dps: float = 500.0  # no-load speed (datasheet "0.12 s/60 deg" = 500 deg/s)
+    stall_torque: float = 2.94  # N m (ST3215: 30 kg cm at 12 V)
+    max_rate_dps: float = 270.0  # no-load speed (ST3215: 0.222 s/60 deg at 12 V)
     deadband_deg: float = 0.0  # servo does not react to position errors smaller than this (full width)
-    resolution_deg: float = 0.0  # command quantisation (PWM / DAC resolution)
+    resolution_deg: float = 0.0  # command quantisation (ST3215: 360/4096 = 0.088 deg)
     backlash_deg: float = 0.0  # free play between servo output and canard (full width)
     hinge_from_root_le: float | None = None  # m, chordwise hinge line position; None = planform area centroid
 
@@ -202,6 +203,7 @@ class ImuConfig:
 
 @dataclass
 class BaroConfig:
+    name: str
     station: float  # m from the nose tip
     enabled: bool = True
     rate_hz: float = 50.0
@@ -234,7 +236,7 @@ class GnssConfig:
 class SensorsConfig:
     seed: int = 0  # all random sensor errors (turn-on biases, noise) derive from this
     imu: list[ImuConfig] = field(default_factory=list)
-    baro: BaroConfig | None = None
+    baro: list[BaroConfig] = field(default_factory=list)
     gnss: GnssConfig | None = None
 
 
@@ -415,10 +417,10 @@ def _validate(cfg: Config) -> None:
     if min(act.natural_frequency_hz, act.damping_ratio, act.stiffness, act.stall_torque, act.max_rate_dps,
            act.limit_deg) <= 0 or min(act.deadband_deg, act.resolution_deg, act.backlash_deg) < 0:
         raise ConfigError("actuators.canards: dynamics parameters must be > 0, deadband/resolution/backlash >= 0")
-    sensors = [*cfg.sensors.imu, *(x for x in (cfg.sensors.baro, cfg.sensors.gnss) if x is not None)]
-    names = [i.name for i in cfg.sensors.imu]
-    if len(set(names)) != len(names) or {"baro", "gnss"} & set(names):
-        raise ConfigError("sensors.imu: names must be unique (and not 'baro' or 'gnss')")
+    sensors = [*cfg.sensors.imu, *cfg.sensors.baro, *([cfg.sensors.gnss] if cfg.sensors.gnss is not None else [])]
+    names = [s.name for s in (*cfg.sensors.imu, *cfg.sensors.baro)]
+    if len(set(names)) != len(names) or "gnss" in names:
+        raise ConfigError("sensors.imu / sensors.baro: names must be unique (and not 'gnss')")
     for sc in sensors:
         if not (0 < sc.rate_hz <= 1.0 / cfg.simulation.dt + 1e-9):
             raise ConfigError(f"sensor rate {sc.rate_hz} Hz must be in (0, 1/simulation.dt]")

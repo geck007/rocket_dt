@@ -1,15 +1,17 @@
 """A simple strapdown state estimator built only from sensor samples.
 
 On the pad (before launch is detected) it averages the IMU: the mean gyro reading is
-the gyro bias, and the mean specific force points up, which gives the initial tilt.
+the gyro bias, and the mean specific force points up, which gives the initial tilt. Its
+magnitude must be the local gravity (``gravity``, from the launch site), so the excess is
+the accelerometer's bias along the vertical; that part is removed from every sample.
 The heading about the vertical can't be observed this way and is set arbitrarily; it
 doesn't matter for tilt. After launch it integrates the gyro (attitude quaternion) and
-the accelerometer (velocity, position), and uses the barometer for air density.
+the accelerometer (velocity, position), and uses a barometer for air density.
 
-Without aiding the errors grow: accelerometer bias tilts the initial attitude by about
-bias/g (20 mg -> ~1 deg), gyro g-sensitivity adds attitude error during the boost (a few
-degrees at 0.1 deg/s/g), and that error tilts the integrated thrust, so the velocity is
-off by several m/s at burnout and the position by tens of metres at apogee.
+Without aiding the errors grow: the accelerometer's horizontal bias tilts the initial
+attitude by about bias/g (40 mg -> ~2 deg), gyro g-sensitivity adds attitude error during
+the boost (~1 deg at 0.05 deg/s/g), and that error tilts the integrated thrust, so the
+velocity is off by several m/s at burnout and the position by tens of metres at apogee.
 
 Optional GNSS aiding (``update_gnss``, used by pad_hold.py):
 
@@ -45,8 +47,9 @@ UP = np.array([0.0, 0.0, 1.0])
 class StrapdownEstimator:
     def __init__(self, imu: ImuConfig, launch_accel_g: float = 3.0, launch_samples: int = 5,
                  rail_tilt_deg: float = 0.0, rail_azimuth_deg: float | None = None, min_align_tilt_deg: float = 4.0,
-                 gnss_gain_pos: float = 0.3, gnss_gain_vel: float = 0.5):
+                 gnss_gain_pos: float = 0.3, gnss_gain_vel: float = 0.5, gravity: float = G0):
         self.C_sb = mount_rotation(*imu.orientation_deg)  # sensor -> body
+        self.g = gravity  # local gravity at the launch site, m/s^2
         self.launch_accel = launch_accel_g * G0
         self.launch_samples = launch_samples
         self.rail_azimuth = None if rail_azimuth_deg is None else math.radians(rail_azimuth_deg)
@@ -60,6 +63,7 @@ class StrapdownEstimator:
         self.calibrated = False  # True if there were pad samples to calibrate from
         self.q = Q.from_two_vectors(np.array([1.0, 0.0, 0.0]), UP)  # until calibrated: assume vertical
         self.gyro_bias = np.zeros(3)
+        self.accel_bias = np.zeros(3)  # body frame; only the component along the pad's vertical is known
         self.omega = np.zeros(3)  # body rates, bias removed
         self.velocity = np.zeros(3)  # ENU (heading arbitrary), m/s
         self.position = np.zeros(3)
@@ -86,7 +90,7 @@ class StrapdownEstimator:
         return 0.5 * self.air_density * self.speed ** 2
 
     def update_imu(self, s: ImuSample) -> None:
-        g_b, f_b = self.C_sb @ s.gyro, self.C_sb @ s.accel
+        g_b, f_b = self.C_sb @ s.gyro, self.C_sb @ s.accel - self.accel_bias
         dt = 0.0 if self._t_last is None else s.t - self._t_last
         self._t_last = s.t
         if not self.launched:
@@ -94,6 +98,7 @@ class StrapdownEstimator:
             above = sum(f[0] > self.launch_accel for _, f in self._recent)
             if above == self.launch_samples:
                 self._launch(s.t - (self.launch_samples - 1) * dt)
+                f_b = f_b - self.accel_bias  # calibrated just now
             elif len(self._recent) == self.launch_samples:
                 g0, f0 = self._recent[0]
                 self._sum_g += g0
@@ -105,7 +110,7 @@ class StrapdownEstimator:
         w = float(np.linalg.norm(self.omega))
         if w > 0 and dt > 0:
             self.q = Q.normalize(Q.multiply(self.q, Q.from_axis_angle(self.omega, w * dt)))
-        accel = self.R @ f_b - G0 * UP
+        accel = self.R @ f_b - self.g * UP
         self.position += self.velocity * dt + 0.5 * accel * dt * dt
         self.velocity += accel * dt
         self._history.append((s.t, self.position.copy(), self.velocity.copy()))
@@ -141,7 +146,9 @@ class StrapdownEstimator:
         if self._n > 0:
             self.calibrated = True
             self.gyro_bias = self._sum_g / self._n
-            up_b = self._sum_f / np.linalg.norm(self._sum_f)
+            f_pad = self._sum_f / self._n
+            up_b = f_pad / np.linalg.norm(f_pad)
+            self.accel_bias = (np.linalg.norm(f_pad) - self.g) * up_b
             self.q = Q.from_two_vectors(up_b, UP)  # rotates the measured "up" onto ENU up
             lean = self.R[:2, 0]  # horizontal part of the body axis, estimated frame
             if self.align and np.linalg.norm(lean) > 0.0:

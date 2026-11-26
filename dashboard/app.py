@@ -14,7 +14,12 @@ import dataclasses
 import html
 import json
 import math
+import os
 from pathlib import Path
+
+# one BLAS thread, set before numpy loads (see rocket_dt/__init__.py)
+for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
 
 import numpy as np
 import pandas as pd
@@ -288,8 +293,8 @@ with st.sidebar.form("scenario"):
         sc_ = c.sensors
         for k, imu in enumerate(sc_.imu):
             knob(f"IMU '{imu.name}'", f"sensors.imu.{k}.enabled", imu.enabled, st.checkbox)
-        if sc_.baro is not None:
-            knob("Barometer", "sensors.baro.enabled", sc_.baro.enabled, st.checkbox)
+        for k, baro in enumerate(sc_.baro):
+            knob(f"Barometer '{baro.name}'", f"sensors.baro.{k}.enabled", baro.enabled, st.checkbox)
         if sc_.gnss is not None:
             knob("GNSS", "sensors.gnss.enabled", sc_.gnss.enabled, st.checkbox)
         if sc_.imu or sc_.baro or sc_.gnss:
@@ -526,12 +531,13 @@ if S or any(f"canard_cmd_{k}" in d for k in range(R["n_canards"])):
                   + [(k, _hold(S[k]["t"], S[k]["gy"]) * DEG) for k in imus]),
                  ("Axial specific force: accels vs truth [m/s²]", [("truth", _hold(g0["t"], g0["true_ax"]))]
                   + [(k, _hold(S[k]["t"], S[k]["ax"])) for k in imus])]
-    if "baro" in S:
-        b = S["baro"]
+    baros = [k for k, v in S.items() if "pressure" in v]
+    if baros:
         from rocket_dt.sensors import pressure_altitude
+        b0 = S[baros[0]]
         sens.append(("Baro altitude (zeroed on the pad) vs truth [m]",
-                     [("truth", _hold(b["t"], b["true_altitude"] - b["true_altitude"][0])),
-                      ("baro", _hold(b["t"], pressure_altitude(b["pressure"], b["pressure"][0])))]))
+                     [("truth", _hold(b0["t"], b0["true_altitude"] - b0["true_altitude"][0]))]
+                     + [(k, _hold(S[k]["t"], pressure_altitude(S[k]["pressure"], S[k]["pressure"][0]))) for k in baros]))
     if "gnss" in S:
         n = S["gnss"]
         sens += [("GNSS altitude vs truth [m]", [("truth", _hold(n["t"], n["true_u"])), ("GNSS", _hold(n["t"], n["u"]))]),

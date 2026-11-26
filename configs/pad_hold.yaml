@@ -1,6 +1,10 @@
 # Example closed-loop flight: the pad_hold controller (rocket_dt/controllers/pad_hold.py) keeps the rocket
 # over the pad, i.e. it minimises the horizontal distance from the pad's vertical axis. Same scenario as
-# vertical_hold.yaml (5 deg rail, 4 m/s wind), with the GNSS receiver on: the position estimate needs it.
+# vertical_hold.yaml (5 deg rail, 4 m/s wind).
+#
+# WHAT-IF: the flight hardware has no GNSS receiver, and without one pad_hold flies exactly like
+# vertical_hold (the IMUs alone can't estimate the position well enough to steer on it). This config adds
+# a hypothetical receiver to show what the guidance does when it has a position.
 extends: baseline.yaml
 
 launch:
@@ -11,8 +15,12 @@ environment:
     speed: 4.0
 
 sensors:
-  gnss:
-    enabled: true
+  gnss:                           # hypothetical u-blox M10-class receiver - NOT on the flight hardware
+    station: 1.00
+    rate_hz: 10
+    latency_s: 0.1
+    max_accel_g: 4.0              # loses lock in the boost
+    reacquire_s: 1.0
 
 controller:
   type: pad_hold

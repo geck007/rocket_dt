@@ -1,8 +1,8 @@
 """Example controller: keep the rocket's axis vertical, and damp body roll.
 
-It uses only sensor samples (StrapdownEstimator) and runs only during powered and
-coasting ascent: canards stay at zero on the pad, on the rail (until the estimated
-speed exceeds ``min_speed``) and after apogee.
+It uses only sensor samples (StrapdownEstimator: one IMU, and one barometer for the air
+density) and runs only during powered and coasting ascent: canards stay at zero on the
+pad, on the rail (until the estimated speed exceeds ``min_speed``) and after apogee.
 
 Control law, with u the lateral command of each canard pair (rad of deflection):
 
@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from rocket_dt.atmosphere import gravity
 from rocket_dt.control import Controller, ControllerInput
 from rocket_dt.controllers.airframe import AirframeParams
 from rocket_dt.controllers.estimation import StrapdownEstimator
@@ -43,6 +44,7 @@ from rocket_dt.controllers.estimation import StrapdownEstimator
 @dataclass
 class Params(AirframeParams):  # airframe constants (Sref, CNa_tot, ...): see airframe.py; not used here
     imu: str = "imu0"  # preferred IMU; the first enabled IMU is used if this one is disabled
+    baro: str = "baro0"  # preferred barometer (air density), likewise; none at all: sea-level density
     target_direction: list[float] = field(default_factory=lambda: [0.0, 0.0, 1.0])  # ENU; default straight up
     kp: float = 5.0  # rad of pair deflection per rad of tilt
     ki: float = 2.5  # per rad s of tilt
@@ -59,7 +61,10 @@ class VerticalHold(Controller):
         if not imus:
             raise ValueError("vertical_hold needs at least one enabled IMU")
         self.imu = next((i for i in imus if i.name == params.imu), imus[0])
-        self.est = StrapdownEstimator(self.imu)
+        baros = [b for b in cfg.sensors.baro if b.enabled]
+        self.baro = next((b.name for b in baros if b.name == params.baro), baros[0].name if baros else None)
+        self.gravity = gravity(cfg.launch.latitude_deg, cfg.launch.altitude_msl)  # known launch site
+        self.est = StrapdownEstimator(self.imu, gravity=self.gravity)
         canards = next(f for f in rocket.aero.fins if f.is_canard)
         self.e_r = np.column_stack([np.cos(canards.angles), np.sin(canards.angles)])  # (n, 2)
         t = np.asarray(params.target_direction, dtype=float)
@@ -77,7 +82,7 @@ class VerticalHold(Controller):
     def update(self, inp: ControllerInput) -> np.ndarray:
         for s in inp.sensors.imu.get(self.imu.name, []):
             self.est.update_imu(s)
-        for s in inp.sensors.baro:
+        for s in inp.sensors.baro.get(self.baro, []):
             self.est.update_baro(s)
         est, p = self.est, self.p
         R = est.R

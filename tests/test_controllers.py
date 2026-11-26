@@ -86,6 +86,18 @@ def test_estimator_calibrates_on_the_pad_and_detects_launch():
     assert math.degrees(math.acos(axis[2])) == pytest.approx(5.0, abs=1e-6)
 
 
+def test_estimator_removes_the_vertical_accel_bias_on_the_pad():
+    g_site = 9.792
+    est = StrapdownEstimator(ImuConfig(name="imu0", station=1.0), gravity=g_site)
+    bias = np.array([-0.9, 0.0, 0.0])  # ~ -90 mg along the body axis
+    t = _feed(est, 1000, [0, 0, 0], g_site * np.array([1.0, 0, 0]) + bias, t0=-2.0)
+    t = _feed(est, 5, [0, 0, 0], [60.0, 0, 0] + bias, t0=t)
+    assert est.launched and est.accel_bias == pytest.approx(bias, abs=1e-9)
+    _feed(est, 5000, [0, 0, 0], [g_site + 20.0, 0, 0] + bias, t0=t)  # 10 s at 20 m/s^2 net, straight up
+    expected = (60.0 - g_site) * DT + 20.0 * 5000 * DT  # the launch sample, then 10 s at 20 m/s^2
+    assert est.velocity[2] == pytest.approx(expected, abs=1e-6)  # no bias drift (it would be 9 m/s)
+
+
 def test_estimator_integrates_rotation():
     est = StrapdownEstimator(ImuConfig(name="imu0", station=1.0))
     t = _feed(est, 500, [0, 0, 0], [G0, 0, 0], t0=-1.0)
@@ -146,12 +158,16 @@ def test_vertical_hold_keeps_the_rocket_upright(root):
             cfg.controller.params = {}
         r = build_simulation(cfg).run()
         d = r.data
-        asc = d["t"] >= r.events["rail_exit"]
-        out[kind] = (math.degrees(d["zenith_angle"][asc].max()), d)
+        asc = (d["t"] >= r.events["rail_exit"]) & (d["t"] <= r.events["apogee"])
+        fast = asc & (d["airspeed"] > 20.0)  # canards on until the estimated speed drops below min_speed (15 m/s)
+        out[kind] = (math.degrees(d["zenith_angle"][fast].max()), math.degrees(d["zenith_angle"][asc].max()), d)
     assert out["none"][0] > 45.0  # 5 deg rail + 4 m/s wind: weathercocks far over without control
     assert out["vertical_hold"][0] < 10.0
-    d = out["vertical_hold"][1]
+    assert out["vertical_hold"][1] < 15.0  # tips a little further in the last seconds, with the canards off
+    d = out["vertical_hold"][2]
     assert d["ctrl_active"].max() == 1.0 and d["ctrl_calibrated"][-1] == 1.0
+    off = np.where(d["ctrl_active"] > 0)[0][-1]
+    assert d["airspeed"][off] == pytest.approx(15.0, abs=3.0)  # estimated speed still right near apogee
     assert np.degrees(np.abs(d["p"]).max()) < 30.0  # roll damped
 
 

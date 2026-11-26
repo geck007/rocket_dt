@@ -1,4 +1,4 @@
-"""Sensor models: IMUs (accelerometer + gyroscope), barometer and GNSS receiver.
+"""Sensor models: IMUs (accelerometer + gyroscope), barometers and GNSS receiver.
 
 Every sensor samples the true state at its own rate (a whole number of simulation
 steps) and its sample becomes available to the flight software ``latency_s`` later.
@@ -204,10 +204,9 @@ class Imu(_Sensor):
 
 
 class Barometer(_Sensor):
-    name = "baro"
-
     def __init__(self, cfg: BaroConfig, sim_dt, rng):
         super().__init__(cfg, sim_dt, rng)
+        self.name = cfg.name
         self.bias = rng.normal(0.0, cfg.bias_sigma_pa)
         self.t_bias = rng.normal(0.0, cfg.temperature_bias_sigma_k)
         self.p_lag = None
@@ -237,6 +236,11 @@ class Barometer(_Sensor):
         self.log.append({"t": truth.t, "pressure": p, "temperature": temp,
                          "true_pressure": air.pressure, "true_altitude": h})
         return BaroSample(truth.t, p, temp)
+
+    def describe(self) -> str:
+        c = self.cfg
+        return (super().describe() + f", station {c.station:.3f} m; noise {c.noise_pa:g} Pa, "
+                f"bias sigma {c.bias_sigma_pa:g} Pa, resolution {c.resolution_pa:g} Pa, lag {c.lag_s * 1e3:.0f} ms")
 
 
 class Gnss(_Sensor):
@@ -279,7 +283,7 @@ class Gnss(_Sensor):
 class SensorReadings:
     """New samples since the previous controller update, oldest first."""
     imu: dict[str, list[ImuSample]] = field(default_factory=dict)
-    baro: list[BaroSample] = field(default_factory=list)
+    baro: dict[str, list[BaroSample]] = field(default_factory=dict)
     gnss: list[GnssSample] = field(default_factory=list)
 
 
@@ -293,12 +297,15 @@ class SensorSuite:
         cfg, dt = self.cfg, self.sim_dt
         rng = lambda k: np.random.default_rng([cfg.seed, k])  # noqa: E731  one stream per sensor slot
         self.sensors: list[_Sensor] = [Imu(c, dt, rng(i)) for i, c in enumerate(cfg.imu) if c.enabled]
-        if cfg.baro is not None and cfg.baro.enabled:
-            self.sensors.append(Barometer(cfg.baro, dt, rng(1000)))
+        self.sensors += [Barometer(c, dt, rng(1000 + 2 * i)) for i, c in enumerate(cfg.baro) if c.enabled]
         if cfg.gnss is not None and cfg.gnss.enabled:
             self.sensors.append(Gnss(cfg.gnss, dt, rng(1001)))
         self._queue: deque = deque()
-        self._pending = SensorReadings(imu={s.name: [] for s in self.sensors if isinstance(s, Imu)})
+        self._pending = self._empty()
+
+    def _empty(self) -> SensorReadings:
+        return SensorReadings(imu={s.name: [] for s in self.sensors if isinstance(s, Imu)},
+                              baro={s.name: [] for s in self.sensors if isinstance(s, Barometer)})
 
     @property
     def active(self) -> bool:
@@ -324,11 +331,11 @@ class SensorSuite:
             elif isinstance(s, Imu):
                 p.imu[s.name].append(smp)
             elif isinstance(s, Barometer):
-                p.baro.append(smp)
+                p.baro[s.name].append(smp)
             else:
                 p.gnss.append(smp)
         self._queue = keep
-        self._pending = SensorReadings(imu={k: [] for k in p.imu})
+        self._pending = self._empty()
         return p
 
     def logs(self) -> dict[str, dict[str, np.ndarray]]:
@@ -337,8 +344,8 @@ class SensorSuite:
 
     def describe(self) -> list[str]:
         lines = [s.describe() for s in self.sensors]
-        off = [c.name for c in self.cfg.imu if not c.enabled]
-        off += [n for n, c in (("baro", self.cfg.baro), ("gnss", self.cfg.gnss)) if c is not None and not c.enabled]
+        off = [c.name for c in (*self.cfg.imu, *self.cfg.baro) if not c.enabled]
+        off += ["gnss"] if self.cfg.gnss is not None and not self.cfg.gnss.enabled else []
         if off:
             lines.append(f"SENSORS disabled: {', '.join(off)}")
         return lines or ["SENSORS none configured"]

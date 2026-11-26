@@ -18,14 +18,16 @@ target is vertical and this is vertical_hold.
 Navigation: the guidance is only as good as the position estimate. The IMU alone drifts by
 tens of metres by apogee (gyro g-sensitivity in the boost, see estimation.py), which is
 as large as the distance being removed, so this controller aids the estimator with GNSS
-(``sensors.gnss.enabled: true``, as in configs/pad_hold.yaml). The receiver loses lock in
-the boost and reacquires about a second after burnout; until then the estimate is inertial.
+(``sensors.gnss``). The flight hardware has no receiver; configs/pad_hold.yaml adds a
+hypothetical one. The receiver loses lock in the boost and reacquires about a second after
+burnout; until then the estimate is inertial.
 GNSS needs a true heading, which is taken from the rail: its tilt and azimuth as measured
 at the pad (``rail_tilt_deg``, ``rail_azimuth_deg``; by default the config's ``launch``
 values) and the lean the accelerometer measures on the pad. The heading error is
-~15 deg rms on a 5 deg rail, which costs little.
+~25 deg rms on a 5 deg rail with the LSM6DSM (40 mg bias); in ~6 % of Monte Carlo runs it
+exceeds ~50 deg and the guidance steers off (beyond 90 deg, away from the pad).
 
-Without a usable position (GNSS disabled, or a rail tilted less than ``min_align_tilt_deg``
+Without a usable position (no GNSS, or a rail tilted less than ``min_align_tilt_deg``
 so the heading can't be aligned) the target is vertical: steering on the inertial position
 alone roughly doubles the tilt and barely reduces the distance. A magnetometer, or a
 heading state in a Kalman filter, would remove the need for a tilted rail.
@@ -63,7 +65,8 @@ class PadHold(vertical_hold.VerticalHold):
         self.has_gnss = cfg.sensors.gnss is not None and cfg.sensors.gnss.enabled
         self.est = StrapdownEstimator(self.imu, rail_tilt_deg=tilt, rail_azimuth_deg=azimuth,
                                       min_align_tilt_deg=params.min_align_tilt_deg,
-                                      gnss_gain_pos=params.gnss_gain_pos, gnss_gain_vel=params.gnss_gain_vel)
+                                      gnss_gain_pos=params.gnss_gain_pos, gnss_gain_vel=params.gnss_gain_vel,
+                                      gravity=self.gravity)
         self.reset()
 
     def reset(self) -> None:
